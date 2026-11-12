@@ -1,11 +1,11 @@
 #!/bin/sh
 "exec" "`dirname $0`/.venv/bin/python" "$0" "$@"
 """Download images from Yandex Disk and restore their first-upload timestamp."""
-
 import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +18,26 @@ import requests
 API_BASE = "https://cloud-api.yandex.net/v1/disk"
 PAGE_SIZE = 1000
 
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".jpe", ".png", ".tif", ".tiff", ".gif",
+    ".webp", ".avif", ".heic", ".heif", ".bmp", ".dng", ".cr2",
+    ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".rw2",
+    ".orf", ".raf", ".pef", ".ptx", ".3fr", ".fff", ".iiq",
+}
+
+QUICKTIME_VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".m4v", ".3gp", ".3g2", ".qt",
+}
+
+XMP_VIDEO_EXTENSIONS = {
+    ".avi", ".asf", ".wmv", ".flv", ".swf",
+}
+
+OTHER_VIDEO_EXTENSIONS = {
+    ".mkv", ".webm", ".mts", ".m2ts", ".mpg", ".mpeg",
+    ".m2v", ".ogv", ".vob", ".ts",
+}
+
 
 def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
@@ -25,30 +45,40 @@ def log(message: str) -> None:
 
 def normalize_remote_path(value: str) -> str:
     value = value.strip()
+
     if value in ("", "/", "disk:", "disk:/"):
         return "disk:/"
+
     if value.startswith("disk:"):
         suffix = value[len("disk:"):].lstrip("/")
     else:
         suffix = value.lstrip("/")
+
     return "disk:/" + suffix.rstrip("/")
 
 
 def parse_api_datetime(value: str) -> dt.datetime:
-    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = dt.datetime.fromisoformat(
+        value.replace("Z", "+00:00")
+    )
+
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
+
     return parsed
 
 
-def exif_offset(value: dt.datetime) -> str:
+def format_exif_offset(value: dt.datetime) -> str:
     offset = value.utcoffset()
+
     if offset is None:
         return "+00:00"
-    total_minutes = int(offset.total_seconds() // 60)
-    sign = "+" if total_minutes >= 0 else "-"
-    total_minutes = abs(total_minutes)
-    return f"{sign}{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+    minutes = int(offset.total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "-"
+    minutes = abs(minutes)
+
+    return f"{sign}{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def api_get_json(
@@ -56,6 +86,7 @@ def api_get_json(
     endpoint: str,
     **params: Any,
 ) -> dict[str, Any]:
+
     url = f"{API_BASE}{endpoint}"
 
     for attempt in range(5):
@@ -71,6 +102,7 @@ def api_get_json(
                     response.raise_for_status()
 
                 retry_after = response.headers.get("Retry-After")
+
                 delay = (
                     float(retry_after)
                     if retry_after
@@ -81,6 +113,7 @@ def api_get_json(
                     f"API returned HTTP {response.status_code}; "
                     f"retrying in {delay:g}s"
                 )
+
                 time.sleep(delay)
                 continue
 
@@ -90,6 +123,7 @@ def api_get_json(
         except requests.RequestException:
             if attempt == 4:
                 raise
+
             time.sleep(min(2 ** attempt, 30))
 
     raise RuntimeError("API request failed unexpectedly")
@@ -99,6 +133,7 @@ def list_directory(
     session: requests.Session,
     remote_dir: str,
 ) -> Iterator[dict[str, Any]]:
+
     offset = 0
 
     while True:
@@ -128,10 +163,12 @@ def list_directory(
             return
 
 
-def walk_images(
+def walk_files(
     session: requests.Session,
     remote_root: str,
 ) -> Iterator[dict[str, Any]]:
+    """Recursively yield every file, regardless of its media type."""
+
     pending = [remote_root]
 
     while pending:
@@ -150,15 +187,8 @@ def walk_images(
 
             if item_type == "dir":
                 pending.append(item_path)
-                continue
 
-            if item_type != "file":
-                continue
-
-            media_type = (item.get("media_type") or "").lower()
-            mime_type = (item.get("mime_type") or "").lower()
-
-            if media_type == "image" or mime_type.startswith("image/"):
+            elif item_type == "file":
                 yield item
 
 
@@ -167,9 +197,11 @@ def local_path_for_remote(
     remote_root: str,
     output_dir: Path,
 ) -> Path:
+
     full_path = PurePosixPath(
         remote_file.removeprefix("disk:")
     )
+
     root_path = PurePosixPath(
         remote_root.removeprefix("disk:")
     )
@@ -177,7 +209,9 @@ def local_path_for_remote(
     relative = full_path.relative_to(root_path)
 
     if relative.is_absolute() or ".." in relative.parts:
-        raise ValueError(f"Unsafe path returned by API: {remote_file}")
+        raise ValueError(
+            f"Unsafe path returned by API: {remote_file}"
+        )
 
     return output_dir.joinpath(*relative.parts)
 
@@ -190,10 +224,7 @@ def download_file(
     expected_size: int | None,
     overwrite: bool,
 ) -> bool:
-    """Download to a temporary file and atomically rename it into place.
-
-    Returns True when a new download was performed.
-    """
+    """Download atomically. Return True if a new download was performed."""
 
     if target.exists() and not overwrite:
         if (
@@ -205,8 +236,7 @@ def download_file(
 
         raise FileExistsError(
             f"{target} already exists but its size differs "
-            "(or cannot be checked). "
-            "Use --overwrite to download it again."
+            "(or cannot be checked). Use --overwrite."
         )
 
     link_data = api_get_json(
@@ -218,20 +248,22 @@ def download_file(
     href = link_data.get("href")
 
     if not href:
-        raise RuntimeError(f"Download URL missing for {remote_path}")
+        raise RuntimeError(
+            f"Download URL missing for {remote_path}"
+        )
 
     target.parent.mkdir(parents=True, exist_ok=True)
 
     temporary = target.with_name(target.name + ".part")
 
     try:
-        # Use a separate session so the OAuth token is not sent
-        # to the temporary download URL returned by Yandex.
+        # Never send OAuth token to Yandex's temporary download URL.
         with download_session.get(
             href,
             stream=True,
             timeout=(30, 180),
         ) as response:
+
             response.raise_for_status()
 
             with temporary.open("wb") as output:
@@ -258,20 +290,54 @@ def download_file(
         temporary.unlink(missing_ok=True)
 
 
-def read_exif_dates(
+def classify_file(
+    item: dict[str, Any],
+    path: Path,
+) -> str:
+
+    extension = path.suffix.lower()
+
+    media_type = str(
+        item.get("media_type") or ""
+    ).lower()
+
+    mime_type = str(
+        item.get("mime_type") or ""
+    ).lower()
+
+    if (
+        media_type == "image"
+        or mime_type.startswith("image/")
+        or extension in IMAGE_EXTENSIONS
+    ):
+        return "image"
+
+    if extension in QUICKTIME_VIDEO_EXTENSIONS:
+        return "quicktime_video"
+
+    if extension in XMP_VIDEO_EXTENSIONS:
+        return "xmp_video"
+
+    if extension in OTHER_VIDEO_EXTENSIONS:
+        return "other_video"
+
+    if media_type == "video" or mime_type.startswith("video/"):
+        return "other_video"
+
+    return "other"
+
+
+def run_exiftool(
     exiftool: str,
     file_path: Path,
-) -> dict[str, str]:
-    """Read EXIF date tags relevant to CreateDate selection."""
+    *arguments: str,
+) -> None:
 
     command = [
         exiftool,
-        "-json",
-        "-s",
-        "-EXIF:CreateDate",
-        "-EXIF:DateTimeOriginal",
-        "-EXIF:OffsetTimeOriginal",
-        "-EXIF:SubSecTimeOriginal",
+        "-overwrite_original",
+        "-P",
+        *arguments,
         str(file_path),
     ]
 
@@ -282,90 +348,396 @@ def read_exif_dates(
     )
 
     if result.returncode != 0:
-        details = (result.stderr or result.stdout).strip()
+        details = (
+            result.stderr or result.stdout
+        ).strip()
+
         raise RuntimeError(
-            details or f"exiftool exited with status {result.returncode}"
+            details or
+            f"ExifTool exited with status {result.returncode}"
+        )
+
+
+def read_date_metadata(
+    exiftool: str,
+    file_path: Path,
+) -> dict[str, Any]:
+    """Read relevant dates from all metadata groups."""
+
+    command = [
+        exiftool,
+        "-json",
+        "-G1",
+        "-a",
+        "-s",
+        "-CreateDate",
+        "-TrackCreateDate",
+        "-MediaCreateDate",
+        "-DateTimeOriginal",
+        "-OffsetTimeOriginal",
+        "-SubSecTimeOriginal",
+        "-CreationDate",
+        str(file_path),
+    ]
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        details = (
+            result.stderr or result.stdout
+        ).strip()
+
+        raise RuntimeError(
+            details or
+            f"ExifTool exited with status {result.returncode}"
         )
 
     data = json.loads(result.stdout)
+
     return data[0] if data else {}
 
 
-def write_create_date_if_missing(
+def get_tag(
+    metadata: dict[str, Any],
+    tag_name: str,
+    preferred_groups: tuple[str, ...] = (),
+) -> tuple[str | None, str | None]:
+    """Find a tag by its final name, preferring specified groups."""
+
+    matches = [
+        (key, value)
+        for key, value in metadata.items()
+        if key.split(":")[-1].split(" (")[0] == tag_name
+        and value not in (None, "", {})
+    ]
+
+    for group in preferred_groups:
+        for key, value in matches:
+            if key.startswith(group + ":"):
+                return str(value), key
+
+    if matches:
+        return str(matches[0][1]), matches[0][0]
+
+    return None, None
+
+
+def valid_date_value(value: str | None) -> bool:
+
+    if not value:
+        return False
+
+    return (
+        not value.startswith("0000:00:00")
+        and value not in {
+            "0000:00:00 00:00:00",
+            "0000:00:00",
+        }
+    )
+
+
+def write_image_create_date(
     exiftool: str,
     file_path: Path,
     uploaded_at: dt.datetime,
 ) -> str:
-    """Set EXIF:CreateDate only when absent.
+    """Preserve EXIF CreateDate, otherwise use DateTimeOriginal or Yandex."""
 
-    Priority:
-      1. Keep an existing CreateDate unchanged.
-      2. Otherwise copy DateTimeOriginal (and its offset/subseconds).
-      3. Otherwise use the Yandex Disk object's created timestamp.
+    metadata = read_date_metadata(exiftool, file_path)
 
-    Returns the source used:
-      "existing", "DateTimeOriginal", or "Yandex created".
-    """
+    existing, _ = get_tag(
+        metadata,
+        "CreateDate",
+        ("EXIF",),
+    )
 
-    metadata = read_exif_dates(exiftool, file_path)
+    if valid_date_value(existing):
+        return "existing EXIF:CreateDate"
 
-    if metadata.get("CreateDate"):
-        return "existing"
+    original, _ = get_tag(
+        metadata,
+        "DateTimeOriginal",
+        ("EXIF",),
+    )
 
-    date_time_original = metadata.get("DateTimeOriginal")
+    offset, _ = get_tag(
+        metadata,
+        "OffsetTimeOriginal",
+        ("EXIF",),
+    )
 
-    if date_time_original:
-        tags_to_write = [
-            f"-EXIF:CreateDate={date_time_original}"
+    subseconds, _ = get_tag(
+        metadata,
+        "SubSecTimeOriginal",
+        ("EXIF",),
+    )
+
+    if valid_date_value(original):
+        arguments = [
+            f"-EXIF:CreateDate={original}"
         ]
 
-        if metadata.get("OffsetTimeOriginal"):
-            tags_to_write.append(
-                "-EXIF:OffsetTimeDigitized="
-                f"{metadata['OffsetTimeOriginal']}"
+        if offset:
+            arguments.append(
+                f"-EXIF:OffsetTimeDigitized={offset}"
             )
 
-        if metadata.get("SubSecTimeOriginal"):
-            tags_to_write.append(
-                "-EXIF:SubSecTimeDigitized="
-                f"{metadata['SubSecTimeOriginal']}"
+        if subseconds:
+            arguments.append(
+                f"-EXIF:SubSecTimeDigitized={subseconds}"
             )
 
-        source = "DateTimeOriginal"
+        source = "EXIF:DateTimeOriginal"
 
     else:
-        tags_to_write = [
+        arguments = [
             (
                 "-EXIF:CreateDate="
                 f"{uploaded_at.strftime('%Y:%m:%d %H:%M:%S')}"
             ),
             (
                 "-EXIF:OffsetTimeDigitized="
-                f"{exif_offset(uploaded_at)}"
+                f"{format_exif_offset(uploaded_at)}"
             ),
         ]
 
         source = "Yandex created"
 
-    command = [
+    run_exiftool(
         exiftool,
-        "-overwrite_original",
-        "-P",
-        *tags_to_write,
-        str(file_path),
-    ]
-
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
+        file_path,
+        *arguments,
     )
 
-    if result.returncode != 0:
-        details = (result.stderr or result.stdout).strip()
-        raise RuntimeError(
-            details or f"exiftool exited with status {result.returncode}"
+    return source
+
+
+_EXIF_DATETIME_RE = re.compile(
+    r"^(?P<date>\d{4}:\d{2}:\d{2} "
+    r"\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<fraction>\d+))?"
+    r"(?P<zone>Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def parse_exif_datetime(
+    value: str,
+    offset_value: str | None = None,
+) -> tuple[dt.datetime, str | None]:
+
+    match = _EXIF_DATETIME_RE.match(value.strip())
+
+    if not match:
+        raise ValueError(
+            f"Unsupported DateTimeOriginal value: {value!r}"
         )
+
+    parsed = dt.datetime.strptime(
+        match.group("date"),
+        "%Y:%m:%d %H:%M:%S",
+    )
+
+    zone = match.group("zone") or offset_value
+
+    if zone:
+        if zone == "Z":
+            tz = dt.timezone.utc
+            normalized_offset = "+00:00"
+
+        else:
+            compact = zone.replace(":", "")
+
+            sign = 1 if compact[0] == "+" else -1
+            hours = int(compact[1:3])
+            minutes = int(compact[3:5])
+
+            tz = dt.timezone(
+                sign * dt.timedelta(
+                    hours=hours,
+                    minutes=minutes,
+                )
+            )
+
+            normalized_offset = (
+                f"{compact[:3]}:{compact[3:5]}"
+            )
+
+        parsed = parsed.replace(tzinfo=tz)
+
+    else:
+        normalized_offset = None
+
+    fraction = match.group("fraction")
+
+    if fraction:
+        parsed = parsed.replace(
+            microsecond=int((fraction + "000000")[:6])
+        )
+
+    return parsed, normalized_offset
+
+
+def format_datetime_for_quicktime(
+    value: dt.datetime,
+) -> str:
+    """QuickTime integer date tags are stored in UTC."""
+
+    if value.tzinfo is not None:
+        value = value.astimezone(
+            dt.timezone.utc
+        ).replace(tzinfo=None)
+
+    return value.strftime("%Y:%m:%d %H:%M:%S")
+
+
+def format_datetime_with_offset(
+    value: dt.datetime,
+) -> str:
+
+    base = value.strftime("%Y:%m:%d %H:%M:%S")
+
+    if value.tzinfo is None:
+        return base
+
+    return base + format_exif_offset(value)
+
+
+def write_quicktime_video_create_date(
+    exiftool: str,
+    file_path: Path,
+    uploaded_at: dt.datetime,
+) -> str:
+    """Write QuickTime creation dates without overwriting existing dates."""
+
+    metadata = read_date_metadata(exiftool, file_path)
+
+    # Preserve any existing movie, track, media, or Apple creation date.
+    for tag_name, groups in (
+        ("CreateDate", ("QuickTime", "XMP", "EXIF")),
+        ("TrackCreateDate", ("QuickTime",)),
+        ("MediaCreateDate", ("QuickTime",)),
+        ("CreationDate", ("Keys", "QuickTime", "UserData")),
+    ):
+        existing, _ = get_tag(
+            metadata,
+            tag_name,
+            groups,
+        )
+
+        if valid_date_value(existing):
+            return f"existing {tag_name}"
+
+    original, _ = get_tag(
+        metadata,
+        "DateTimeOriginal",
+        ("EXIF", "UserData", "QuickTime", "XMP"),
+    )
+
+    offset, _ = get_tag(
+        metadata,
+        "OffsetTimeOriginal",
+        ("EXIF", "XMP"),
+    )
+
+    if valid_date_value(original):
+        source_date, source_offset = parse_exif_datetime(
+            original,
+            offset,
+        )
+        source = "DateTimeOriginal"
+
+    else:
+        source_date = uploaded_at
+        source_offset = format_exif_offset(uploaded_at)
+        source = "Yandex created"
+
+    quicktime_date = format_datetime_for_quicktime(
+        source_date
+    )
+
+    arguments = [
+        f"-QuickTime:CreateDate={quicktime_date}",
+        f"-QuickTime:TrackCreateDate={quicktime_date}",
+        f"-QuickTime:MediaCreateDate={quicktime_date}",
+    ]
+
+    # String-based dates require an explicit timezone.
+    if source_offset:
+        local_with_offset = format_datetime_with_offset(
+            source_date
+        )
+
+        arguments.append(
+            f"-Keys:CreationDate={local_with_offset}"
+        )
+
+        arguments.append(
+            f"-XMP-xmp:CreateDate={local_with_offset}"
+        )
+
+    run_exiftool(
+        exiftool,
+        file_path,
+        *arguments,
+    )
+
+    return source
+
+
+def write_xmp_video_create_date(
+    exiftool: str,
+    file_path: Path,
+    uploaded_at: dt.datetime,
+) -> str:
+    """Write XMP CreateDate for other supported video containers."""
+
+    metadata = read_date_metadata(exiftool, file_path)
+
+    for tag_name in ("CreateDate", "CreationDate"):
+        existing, _ = get_tag(
+            metadata,
+            tag_name,
+            ("XMP", "QuickTime", "EXIF", "RIFF", "Keys"),
+        )
+
+        if valid_date_value(existing):
+            return f"existing {tag_name}"
+
+    original, _ = get_tag(
+        metadata,
+        "DateTimeOriginal",
+        ("EXIF", "RIFF", "XMP", "QuickTime"),
+    )
+
+    offset, _ = get_tag(
+        metadata,
+        "OffsetTimeOriginal",
+        ("EXIF", "XMP"),
+    )
+
+    if valid_date_value(original):
+        source_date, _ = parse_exif_datetime(
+            original,
+            offset,
+        )
+        source = "DateTimeOriginal"
+
+    else:
+        source_date = uploaded_at
+        source = "Yandex created"
+
+    run_exiftool(
+        exiftool,
+        file_path,
+        (
+            "-XMP-xmp:CreateDate="
+            f"{format_datetime_with_offset(source_date)}"
+        ),
+    )
 
     return source
 
@@ -374,23 +746,21 @@ def set_file_modify_date(
     file_path: Path,
     created: dt.datetime,
 ) -> None:
-    stat = file_path.stat()
-    timestamp = created.timestamp()
 
-    # Keep access time as-is; only change modification time.
+    stat = file_path.stat()
+
     os.utime(
         file_path,
-        (stat.st_atime, timestamp),
+        (stat.st_atime, created.timestamp()),
     )
 
 
 def main() -> int:
+
     parser = argparse.ArgumentParser(
         description=(
-            "Download images from Yandex Disk. Keep an existing "
-            "EXIF:CreateDate; otherwise copy DateTimeOriginal, "
-            "falling back to the Yandex 'created' timestamp. "
-            "Set filesystem modification time to Yandex 'created'."
+            "Download every file from Yandex Disk. "
+            "Set filesystem modification time to Yandex `created`."
         )
     )
 
@@ -403,25 +773,25 @@ def main() -> int:
     parser.add_argument(
         "--remote-path",
         default="disk:/",
-        help='Yandex Disk folder to download (default: "disk:/")',
+        help='Yandex Disk folder (default: "disk:/")',
     )
 
     parser.add_argument(
         "--token",
         default=os.environ.get("YANDEX_DISK_TOKEN"),
-        help="OAuth token; preferably set YANDEX_DISK_TOKEN instead",
+        help="OAuth token; preferably use YANDEX_DISK_TOKEN",
     )
 
     parser.add_argument(
         "--exiftool",
         default="exiftool",
-        help="ExifTool executable (default: exiftool)",
+        help="ExifTool executable",
     )
 
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Re-download and replace files already present locally",
+        help="Re-download and replace existing files",
     )
 
     args = parser.parse_args()
@@ -438,12 +808,15 @@ def main() -> int:
             f"ExifTool executable not found: {args.exiftool}"
         )
 
-    remote_root = normalize_remote_path(args.remote_path)
+    remote_root = normalize_remote_path(
+        args.remote_path
+    )
 
     output_dir = args.output.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     api_session = requests.Session()
+
     api_session.headers.update(
         {
             "Authorization": f"OAuth {args.token}",
@@ -453,30 +826,22 @@ def main() -> int:
 
     download_session = requests.Session()
 
-    downloaded = 0
-    reused = 0
-    processed = 0
-    failed = 0
-    missing_created = 0
+    downloaded = reused = failed = missing_created = 0
 
-    create_date_existing = 0
-    create_date_from_original = 0
-    create_date_from_yandex = 0
+    image_dates_written = image_dates_kept = 0
+    video_dates_written = video_dates_kept = 0
+
+    metadata_skipped = mtime_set = 0
 
     try:
-        for item in walk_images(api_session, remote_root):
+        for item in walk_files(
+            api_session,
+            remote_root,
+        ):
             remote_path = item["path"]
             name = item.get("name", remote_path)
-            created_raw = item.get("created")
-
-            if not created_raw:
-                log(f"SKIP (no created timestamp): {remote_path}")
-                missing_created += 1
-                continue
 
             try:
-                created = parse_api_datetime(created_raw)
-
                 target = local_path_for_remote(
                     remote_path,
                     remote_root,
@@ -495,47 +860,92 @@ def main() -> int:
                 downloaded += int(was_downloaded)
                 reused += int(not was_downloaded)
 
-                exif_error = None
-                create_date_source = None
+                created_raw = item.get("created")
+
+                if not created_raw:
+                    missing_created += 1
+                    metadata_skipped += 1
+
+                    log(
+                        f"DOWNLOADED, no Yandex created timestamp: "
+                        f"{target}"
+                    )
+                    continue
+
+                created = parse_api_datetime(
+                    created_raw
+                )
+
+                file_type = classify_file(
+                    item,
+                    target,
+                )
 
                 try:
-                    create_date_source = write_create_date_if_missing(
-                        exiftool,
-                        target,
-                        created,
-                    )
+                    if file_type == "image":
+                        source = write_image_create_date(
+                            exiftool,
+                            target,
+                            created,
+                        )
+
+                        if source.startswith("existing"):
+                            image_dates_kept += 1
+                        else:
+                            image_dates_written += 1
+
+                    elif file_type == "quicktime_video":
+                        source = write_quicktime_video_create_date(
+                            exiftool,
+                            target,
+                            created,
+                        )
+
+                        if source.startswith("existing"):
+                            video_dates_kept += 1
+                        else:
+                            video_dates_written += 1
+
+                    elif file_type == "xmp_video":
+                        source = write_xmp_video_create_date(
+                            exiftool,
+                            target,
+                            created,
+                        )
+
+                        if source.startswith("existing"):
+                            video_dates_kept += 1
+                        else:
+                            video_dates_written += 1
+
+                    else:
+                        source = "not applicable"
+
+                        if file_type == "other_video":
+                            metadata_skipped += 1
+
                 except Exception as exc:
-                    # Keep FileModifyDate even if EXIF is unsupported.
-                    exif_error = str(exc)
-
-                # FileModifyDate always represents the first-upload
-                # timestamp from Yandex, regardless of the EXIF source.
-                set_file_modify_date(target, created)
-
-                if exif_error:
                     failed += 1
-                    log(
-                        f"WARN (FileModifyDate set, EXIF failed): "
-                        f"{target}: {exif_error}"
-                    )
-                else:
-                    processed += 1
+                    source = f"metadata ERROR: {exc}"
 
-                    if create_date_source == "existing":
-                        create_date_existing += 1
-                    elif create_date_source == "DateTimeOriginal":
-                        create_date_from_original += 1
-                    elif create_date_source == "Yandex created":
-                        create_date_from_yandex += 1
+                # Apply Yandex first-upload time to every file.
+                set_file_modify_date(
+                    target,
+                    created,
+                )
 
-                    log(
-                        f"OK: {target}  "
-                        f"CreateDate={create_date_source}; "
-                        f"FileModifyDate={created.isoformat()}"
-                    )
+                mtime_set += 1
+
+                log(
+                    f"OK: {target} "
+                    f"type={file_type}; "
+                    f"CreateDate={source}; "
+                    f"FileModifyDate={created.isoformat()}"
+                )
 
             except Exception as exc:
                 failed += 1
+
                 log(
                     f"ERROR: {name} ({remote_path}): {exc}"
                 )
@@ -546,14 +956,16 @@ def main() -> int:
 
     log(
         "\nDone: "
-        f"processed={processed}, "
         f"downloaded={downloaded}, "
         f"reused={reused}, "
         f"failed={failed}, "
+        f"FileModifyDate_set={mtime_set}, "
         f"missing_created={missing_created}, "
-        f"CreateDate(existing={create_date_existing}, "
-        f"from_DateTimeOriginal={create_date_from_original}, "
-        f"from_Yandex={create_date_from_yandex})"
+        f"image_CreateDate_written={image_dates_written}, "
+        f"image_CreateDate_kept={image_dates_kept}, "
+        f"video_CreateDate_written={video_dates_written}, "
+        f"video_CreateDate_kept={video_dates_kept}, "
+        f"metadata_skipped={metadata_skipped}"
     )
 
     return 1 if failed or missing_created else 0
@@ -561,3 +973,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
