@@ -64,10 +64,34 @@ set_creation_time() {
         return 1
     fi
 
-    # Preserve filesystem modification time.
+    # Preserve original filesystem timestamps during remuxing.
     touch -r "$video" "$temp_video" 2>/dev/null || :
 
-    mv -f "$temp_video" "$video"
+    mv -f "$temp_video" "$video" || return 1
+
+    # Set filesystem modification time to upload date.
+    python3 - "$video" "$upload_date" <<'PY'
+import os
+import sys
+from datetime import datetime, timezone
+
+path, upload_date = sys.argv[1:3]
+
+try:
+    timestamp = datetime.strptime(
+        upload_date, "%Y%m%d"
+    ).replace(tzinfo=timezone.utc).timestamp()
+    stat = os.stat(path)
+
+    # Update mtime while preserving access time.
+    os.utime(
+        path,
+        ns=(stat.st_atime_ns, int(timestamp * 1_000_000_000)),
+    )
+except Exception as exc:
+    print(f"Failed to set filesystem modification time: {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 # Internal mode used by yt-dlp after each download.
@@ -98,7 +122,7 @@ if [ -z "$username" ]; then
     exit 1
 fi
 
-for cmd in yt-dlp ffmpeg; do
+for cmd in yt-dlp ffmpeg python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Required command not found: $cmd" >&2
         exit 1
@@ -142,7 +166,7 @@ yt-dlp \
     \
     --exec "after_move:$exec_command" \
     \
-    -o "%(autonumber+0)04d_--_%(fulltitle)s_-_%(channel)s_--_[%(webpage_url_domain)s-%(id)s].%(ext)s" \
+    -o "%(autonumber+0)04d-%(fulltitle)s-%(channel)s--[%(webpage_url_domain)s-%(id)s].%(ext)s" \
     --restrict-filenames \
     --trim-filenames 200 \
     \
