@@ -11,6 +11,8 @@ Requirements: Python 3.10+ and exiftool.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import hashlib
 import json
 import math
 import os
@@ -37,6 +39,29 @@ VIDEO_EXTENSIONS = {
 }
 
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+
+
+def corrected_webp_name(image_file: Path) -> str | None:
+    """Return a .webp name for a WebP container mislabeled as JPEG."""
+    if image_file.suffix.lower() not in {".jpg", ".jpeg"}:
+        return None
+    try:
+        with image_file.open("rb") as file:
+            header = file.read(12)
+    except OSError as error:
+        log("warning", f"Could not inspect image format for {image_file}: {error}")
+        return None
+    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return f"{image_file.stem}.webp"
+    return None
+
+
+def file_sha256(path: Path) -> str:
+    checksum = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 # Short ExifTool tag names are used both for reading and writing.
 EXIF_TAGS = (
@@ -819,18 +844,25 @@ def classify_date_difference(
 
 def write_diff_report(
     image_file: Path,
-    sidecar: Path,
+    sidecar: Path | None,
     output_folder: Path,
     changes: list[tuple[str, Any, str]],
+    output_name: str | None = None,
+    destination_folder: Path | None = None,
 ) -> bool:
     """Write a per-image report containing the proposed metadata changes."""
-    diff_file = output_folder / f"{image_file.name}.diff.txt"
+    destination = (destination_folder or output_folder) / (output_name or image_file.name)
+    diff_file = output_folder / f"{destination.name}.diff.txt"
     lines = [
         f"Media: {image_file}",
-        f"JSON:  {sidecar}",
+        f"JSON:  {sidecar if sidecar else '<not found>'}",
+        f"Output: {destination}",
         "",
         "Changes:",
     ]
+
+    if destination.name != image_file.name:
+        lines.append(f"  Filename: {image_file.name} -> {destination.name}")
 
     for tag, current_value, desired_value in changes:
         lines.extend((
@@ -839,12 +871,12 @@ def write_diff_report(
             f"    JSON-derived value: {display_value(desired_value)}",
         ))
 
-    lines.extend((
-        "",
-        "Command to apply these changes:",
-        f"  {make_exiftool_command(image_file, changes)}",
-        "",
-    ))
+    lines.extend(("", "Commands to apply these changes:"))
+    if destination.name != image_file.name:
+        lines.append(f"  {shlex.join(['cp', '--', str(image_file), str(destination)])}")
+    if changes:
+        lines.append(f"  {make_exiftool_command(destination if output_name else image_file, changes)}")
+    lines.append("")
 
     try:
         diff_file.write_text("\n".join(lines), encoding="utf-8")
@@ -907,47 +939,50 @@ def process_image(
     output_folder: Path,
     write_mode: str,
     reports: dict[str, list[str]],
+    *,
+    output_name: str | None = None,
+    operation_folder: Path | None = None,
 ) -> tuple[bool, bool, bool, bool]:
     """Process one image; return sidecar, changed, written, and failed flags."""
     image_path = str(image_file.resolve())
-    output_image = output_folder / image_file.name
+    output_image = output_folder / (output_name or image_file.name)
+    renamed = output_image.name != image_file.name
     reports["all"].append(image_path)
 
     # Check recognition independently of whether a JSON sidecar exists, so
     # every unsupported/corrupt media file is included in the report.
     current = read_image_metadata(image_file)
     if current is None:
+        if write_mode == "prepare":
+            return False, renamed, False, True
         return process_fallback_file(
-            image_file, output_folder, write_mode, reports
+            image_file, output_folder, write_mode, reports, output_name=output_name
         )
 
     sidecar = find_metadata_file(image_file.parent, image_file)
     if sidecar is None:
-        failed = write_mode == "image" and not copy_image(image_file, output_image)
-        return False, False, False, failed
+        if write_mode in {"image", "prepare"}:
+            copied = copy_image(image_file, output_image)
+            if copied and write_mode == "prepare":
+                copied = write_diff_report(
+                    image_file, None, operation_folder, [], output_name,
+                    output_folder,
+                )
+            if copied and renamed:
+                reports["changed"].append(str(output_image.resolve()))
+            return False, renamed, False, not copied
+        if renamed and not write_diff_report(image_file, None, output_folder, [], output_name):
+            return False, True, False, True
+        return False, renamed, False, False
 
     metadata = load_sidecar(sidecar)
     if metadata is None:
-        if write_mode == "image":
+        if write_mode in {"image", "prepare"}:
             copied = copy_image(image_file, output_image)
             return True, False, False, not copied
         return True, False, False, True
 
     desired = build_desired_metadata(metadata, image_file.name)
-    if desired and current is None:
-        if write_mode == "image":
-            if not copy_image(image_file, output_image):
-                return True, False, False, True
-            has_filesystem_dates = any(
-                tag in desired for tag in ("FileModifyDate", "FileCreateDate")
-            )
-            filesystem_ok = apply_filesystem_metadata(output_image, desired)
-            wrote_filesystem_dates = filesystem_ok and has_filesystem_dates
-            if wrote_filesystem_dates:
-                reports["changed"].append(str(output_image.resolve()))
-            return True, False, wrote_filesystem_dates, not filesystem_ok
-        return True, False, False, False
-
     changes, timezone_category = compare_metadata(image_file, desired, current or {})
     if timezone_category:
         reports[timezone_category].append(image_path)
@@ -955,21 +990,27 @@ def process_image(
     if changes:
         log("warning", f"Found {len(changes)} changed tag(s): {image_file.name}")
 
-    if write_mode == "image":
+    if write_mode in {"image", "prepare"}:
         if not copy_image(image_file, output_image):
-            return True, bool(changes), False, True
-        if not changes:
-            return True, False, False, False
-        if not apply_metadata(output_image, changes):
+            return True, bool(changes) or renamed, False, True
+        if changes and not apply_metadata(output_image, changes):
             return True, True, False, True
-        reports["changed"].append(str(output_image.resolve()))
+        if write_mode == "prepare" and not write_diff_report(
+            image_file, sidecar, operation_folder, changes, output_name,
+            output_folder,
+        ):
+            return True, True, False, True
+        if changes or renamed:
+            reports["changed"].append(str(output_image.resolve()))
         log("success", f"Wrote updated image: {output_image}")
-        return True, True, True, False
+        return True, bool(changes) or renamed, bool(changes), False
 
-    if changes and not write_diff_report(image_file, sidecar, output_folder, changes):
+    if (changes or renamed) and not write_diff_report(
+        image_file, sidecar, output_folder, changes, output_name
+    ):
         return True, True, False, True
 
-    return True, bool(changes), False, False
+    return True, bool(changes) or renamed, False, False
 
 
 def compare_video_metadata(
@@ -1125,6 +1166,7 @@ def process_video(
 
 def process_photo_folder(
     folder: Path, output_folder: Path, write_mode: str, reports: dict[str, list[str]],
+    prepare_manifest: list[dict[str, str]] | None = None,
 ) -> tuple[int, int, int, int, int]:
     """Process one photo folder.
 
@@ -1132,7 +1174,8 @@ def process_photo_folder(
     media_metadata_written, media_failed).
     """
     log("info", f"Comparing metadata in: {folder}")
-    output_folder.mkdir(parents=True, exist_ok=True)
+    if write_mode != "prepare":
+        output_folder.mkdir(parents=True, exist_ok=True)
     media_files = sorted(
         (
             path for path in folder.iterdir()
@@ -1149,13 +1192,50 @@ def process_photo_folder(
     written = 0
     failed = 0
     skipped = 0
-
+    old_jpg_names: list[str] = []
+    webp_by_file = {
+        media_file: corrected_webp_name(media_file) for media_file in media_files
+    }
+    output_names = Counter(
+        f"{media_file.name}.mp4" if media_file.suffix.lower() == ".mp"
+        else webp_by_file[media_file] or media_file.name
+        for media_file in media_files
+    )
+    webp_names = Counter(
+        name for name in webp_by_file.values() if name is not None
+    )
     for media_file in media_files:
         suffix = media_file.suffix.lower()
+        webp_name = webp_by_file[media_file]
+        output_name = (
+            f"{media_file.name}.mp4" if suffix == ".mp"
+            else webp_name or media_file.name
+        )
+        if write_mode == "prepare" and webp_name is None:
+            skipped += 1
+            continue
+        if write_mode == "prepare":
+            old_jpg_names.append(media_file.name)
+        if (
+            (webp_name is not None and webp_names[webp_name] > 1)
+            or (write_mode == "image" and output_names[output_name] > 1)
+        ):
+            log("error", f"Multiple source files would produce {folder.name}/{output_name}")
+            failed += 1
+            if write_mode == "prepare" and prepare_manifest is not None:
+                prepare_manifest.append({
+                    "folder": folder.name,
+                    "old_name": media_file.name,
+                    "prepared": str(Path(folder.name) / webp_name),
+                    "status": "failed",
+                })
+            continue
+        if webp_name is not None:
+            if not output_folder.exists():
+                output_folder.mkdir(parents=True, exist_ok=True)
 
         # In image mode, an existing destination means this source file has
         # already been copied/processed. Pixel .MP files get an .mp4 suffix.
-        output_name = f"{media_file.name}.mp4" if suffix == ".mp" else media_file.name
         output_file = output_folder / output_name
         if write_mode == "image" and output_file.exists():
             skipped += 1
@@ -1185,19 +1265,64 @@ def process_photo_folder(
                 processor = process_image
             else:
                 processor = process_fallback_file
-            has_sidecar, changed, was_written, had_error = processor(
-                media_file, output_folder, write_mode, reports
-            )
+            if webp_name is not None:
+                operation_folder = None
+                if write_mode == "prepare":
+                    operation_folder = (
+                        output_folder.parent / "operations" / "prepare" / folder.name
+                    )
+                    operation_folder.mkdir(parents=True, exist_ok=True)
+                has_sidecar, changed, was_written, had_error = process_image(
+                    media_file, output_folder, write_mode, reports,
+                    output_name=webp_name,
+                    operation_folder=operation_folder,
+                )
+            else:
+                has_sidecar, changed, was_written, had_error = processor(
+                    media_file, output_folder, write_mode, reports
+                )
         sidecars += has_sidecar
         needing_changes += changed
         written += was_written
+        source_sha256 = None
+        if write_mode == "prepare" and not had_error:
+            try:
+                source_sha256 = file_sha256(media_file)
+            except OSError as error:
+                log("error", f"Could not hash {media_file}: {error}")
+                had_error = True
         failed += had_error
+        if write_mode == "prepare" and prepare_manifest is not None:
+            entry = {
+                "folder": folder.name,
+                "old_name": media_file.name,
+                "prepared": str(Path(folder.name) / webp_name),
+                "status": "failed" if had_error else "ready",
+            }
+            if source_sha256 is not None:
+                entry["source_sha256"] = source_sha256
+            prepare_manifest.append(entry)
+
+    if write_mode == "prepare" and old_jpg_names:
+        list_file = (
+            output_folder.parent / "operations" / "prepare" / folder.name
+            / "old_jpg_names.txt"
+        )
+        try:
+            list_file.parent.mkdir(parents=True, exist_ok=True)
+            list_file.write_text(
+                "".join(f"{name}\n" for name in old_jpg_names),
+                encoding="utf-8",
+            )
+        except OSError as error:
+            log("error", f"Could not write {list_file}: {error}")
+            failed += 1
 
     processed = len(media_files) - skipped
     log(
         "success",
         f"Completed {folder.name}: {processed} media files processed, "
-        f"{skipped} already present in output and skipped, "
+        f"{skipped} skipped, "
         f"{needing_changes} needing changes, {failed} errors",
     )
     return processed, sidecars, needing_changes, written, failed
@@ -1251,12 +1376,18 @@ def write_global_reports(
             "Diff mode does not modify media files; changed.txt is therefore empty.",
             "Per-media proposed changes are stored in *.diff.txt files.",
         ))
+    elif write_mode == "prepare":
+        meta_lines.extend((
+            "",
+            "Only WebP containers with .jpg/.jpeg names were processed.",
+            "Ready replacements are listed in manifest.jsonl; per-file operations are in <folder>/*.diff.txt.",
+        ))
     (output_root / "meta.txt").write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
     log("success", f"Wrote meta.txt: {output_root / 'meta.txt'}")
 
 
 def find_and_process_photo_folders(
-    root_dir: Path, output_root: Path, write_mode: str
+    root_dir: Path, output_root: Path, write_mode: str,
 ) -> tuple[int, int, int, int, int, int]:
     log("info", f"Searching for subfolders in: {root_dir}")
     photo_folders = sorted(
@@ -1273,18 +1404,34 @@ def find_and_process_photo_folders(
         "failed_to_recognize": [],
     }
     totals = [0, 0, 0, 0, 0]
+    prepare_manifest: list[dict[str, str]] = []
     log("info", f"Found {len(photo_folders)} photo folder(s)")
     for folder in photo_folders:
         relative_folder = folder.relative_to(root_dir)
         destination = output_root / relative_folder
-        result = process_photo_folder(folder, destination, write_mode, reports)
+        result = process_photo_folder(
+            folder, destination, write_mode, reports, prepare_manifest
+        )
         totals = [total + value for total, value in zip(totals, result)]
 
-    write_global_reports(output_root, write_mode, len(photo_folders), tuple(totals), reports)
+    report_root = (
+        output_root / "operations" / "prepare"
+        if write_mode == "prepare" else output_root
+    )
+    write_global_reports(report_root, write_mode, len(photo_folders), tuple(totals), reports)
+    if write_mode == "prepare":
+        manifest_path = report_root / "manifest.jsonl"
+        manifest_path.write_text(
+            "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in prepare_manifest),
+            encoding="utf-8",
+        )
+        log("success", f"Wrote prepare manifest: {manifest_path}")
     return len(photo_folders), *totals
 
 
-def process_folder(takeout_folder: Path, output_folder: Path, write_mode: str) -> int:
+def process_folder(
+    takeout_folder: Path, output_folder: Path, write_mode: str,
+) -> int:
     log("info", f"Processing source folder: {takeout_folder}")
     log("info", f"Writing results to: {output_folder}")
     google_photo_dir = takeout_folder / "Google Photos"
@@ -1317,9 +1464,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--write",
-        choices=("image", "diff"),
+        choices=("image", "diff", "prepare"),
         default="diff",
-        help="Copy every source file except JSON sidecars; apply supported metadata or filesystem-only dates for unrecognized types (image mode), or write diffs only (default: diff)",
+        help="image: process all files; diff: write reports only (default); prepare: process only WebP files mislabeled .jpg/.jpeg and write an operations manifest",
     )
     return parser.parse_args()
 
@@ -1355,9 +1502,12 @@ def main() -> int:
     log("success", "Script completed.")
     if args.write == "image":
         log("info", "All source files except JSON sidecars were copied to the output directory; recognized files receive supported metadata writes, while unrecognized files receive filesystem-date writes only.")
-    else:
+    elif args.write == "prepare":
+        log("info", "Only mislabeled WebP files were written. Operation reports and manifest are in operations/prepare/.")
+    elif args.write == "diff":
         log("info", "Only per-media diff reports for files with metadata changes were written.")
-    log("info", "Global reports (meta.txt, all.txt, changed.txt, timezone lists, and failed_to_recognize.txt) were written to the output directory.")
+    report_directory = output_dir / "operations" / "prepare" if args.write == "prepare" else output_dir
+    log("info", f"Global reports (meta.txt, all.txt, changed.txt, timezone lists, and failed_to_recognize.txt) were written to {report_directory}.")
     return exit_code
 
 
