@@ -28,7 +28,7 @@ TAG_ARGS = (
 EXTENSION_GROUPS = (
     {"jpg", "jpeg", "jpe"}, {"tif", "tiff"}, {"heic", "heif"},
     {"mp4", "m4v"}, {"mov", "qt"}, {"mpg", "mpeg"},
-    {"3gp", "3g2"}, {"nef", "nrw"},
+    {"3gp", "3g2"}, {"nef", "nrw"}, {"json", "jsonl"},
 )
 
 

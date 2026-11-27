@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -74,12 +75,53 @@ def corrected_image_name(image_file: Path) -> str | None:
         return webp_name
     if is_jpeg_named_png(image_file):
         return f"{image_file.stem}.jpg"
+    if image_file.suffix.lower() in {".heic", ".heif"}:
+        try:
+            with image_file.open("rb") as file:
+                if file.read(3) == b"\xff\xd8\xff":
+                    return f"{image_file.stem}.jpg"
+        except OSError as error:
+            log("warning", f"Could not inspect image format for {image_file}: {error}")
+    if image_file.suffix.lower() in {".jpg", ".jpeg"}:
+        try:
+            with image_file.open("rb") as file:
+                if file.read(8) == b"\x89PNG\r\n\x1a\n":
+                    return f"{image_file.stem}.png"
+        except OSError as error:
+            log("warning", f"Could not inspect image format for {image_file}: {error}")
+    if image_file.suffix.lower() in {".mkv", ".mov"}:
+        try:
+            with image_file.open("rb") as file:
+                header = file.read(12)
+            if header[4:8] == b"ftyp" and header[8:12] != b"qt  ":
+                return f"{image_file.stem}.mp4"
+        except OSError as error:
+            log("warning", f"Could not inspect video format for {image_file}: {error}")
+    if re.search(r"\.MP(?:~\d+)?$", image_file.name, re.IGNORECASE):
+        try:
+            with image_file.open("rb") as file:
+                if file.read(8)[4:8] == b"ftyp":
+                    return f"{image_file.name}.mp4"
+        except OSError as error:
+            log("warning", f"Could not inspect motion video for {image_file}: {error}")
     return None
 
 
 def repair_action(image_file: Path, corrected_name: str | None) -> str | None:
     if corrected_name is not None:
-        return "webp_rename" if corrected_name.endswith(".webp") else "jpeg_rename"
+        if corrected_name.endswith(".webp"):
+            return "webp_rename"
+        if corrected_name.endswith(".png"):
+            return "png_rename"
+        if corrected_name.endswith(".mp4"):
+            return "mp4_rename"
+        return "jpeg_rename"
+    if image_file.suffix.lower() == ".gif" and find_metadata_file(
+        image_file.parent, image_file
+    ) is not None:
+        return "gif_timezone"
+    if numbered_sidecar(image_file.parent, image_file) is not None:
+        return "numbered_sidecar"
     if (
         image_file.suffix.lower() in IMAGE_EXTENSIONS
         and image_file.stem.endswith("-edited")
@@ -243,6 +285,20 @@ def build_desired_metadata(
             if altitude is not None and altitude != 0.0:
                 desired["GPSAltitude"] = exif_value(get_nested(metadata, "geoData", "altitude"))
 
+    return desired
+
+
+def build_desired_gif_metadata(metadata: dict[str, Any], name: str) -> dict[str, str]:
+    desired = build_desired_metadata(metadata, name)
+    photo_taken_date = exif_date(get_nested(metadata, "photoTakenTime", "timestamp"))
+    for tag in (
+        "CreateDate", "DateTimeOriginal", "OffsetTimeDigitized", "OffsetTimeOriginal"
+    ):
+        desired.pop(tag, None)
+    if photo_taken_date:
+        xmp_date = photo_taken_date.replace(":", "-", 2).replace(" ", "T") + "Z"
+        desired["XMP:CreateDate"] = xmp_date
+        desired["XMP:DateTimeOriginal"] = xmp_date
     return desired
 
 
@@ -521,6 +577,12 @@ def values_equal(tag: str, current: Any, desired: str) -> bool:
     if current is None:
         return False
 
+    if tag in {"XMP:CreateDate", "XMP:DateTimeOriginal"}:
+        current_date = parse_filesystem_datetime(current)
+        desired_date = parse_filesystem_datetime(desired)
+        if current_date is not None and desired_date is not None:
+            return abs((current_date - desired_date).total_seconds()) <= 2
+
     if tag.rsplit(":", 1)[-1] in {
         "GPSLatitude", "GPSLongitude", "GPSAltitude"
     }:
@@ -561,6 +623,21 @@ def find_direct_metadata_file(folder: Path, image_file: Path) -> Path | None:
         folder / f"{image_base}.supplemental-metadata.json",
         folder / f"{image_name}.suppl.json",
         folder / f"{image_name}.supplemental-metadata.json",
+    )
+    direct = next((candidate for candidate in candidates if candidate.is_file()), None)
+    return direct or numbered_sidecar(folder, image_file)
+
+
+def numbered_sidecar(folder: Path, image_file: Path) -> Path | None:
+    """Match image(1).jpg with image.jpg.supplemental-metadata(1).json."""
+    match = re.fullmatch(r"(.+)\((\d+)\)(\.[^.]+)", image_file.name)
+    if match is None:
+        return None
+    base_name = match.group(1) + match.group(3)
+    number = match.group(2)
+    candidates = (
+        folder / f"{base_name}.supplemental-metadata({number}).json",
+        folder / f"{base_name}.suppl({number}).json",
     )
     return next((candidate for candidate in candidates if candidate.is_file()), None)
 
@@ -1006,6 +1083,9 @@ def process_image(
         return process_fallback_file(
             image_file, output_folder, write_mode, reports, output_name=output_name
         )
+    if image_file.suffix.lower() == ".gif":
+        current["XMP:CreateDate"] = current.get("CreateDate")
+        current["XMP:DateTimeOriginal"] = current.get("DateTimeOriginal")
 
     sidecar = find_metadata_file(image_file.parent, image_file)
     if sidecar is None:
@@ -1030,7 +1110,11 @@ def process_image(
             return True, False, False, not copied
         return True, False, False, True
 
-    desired = build_desired_metadata(metadata, image_file.name)
+    desired = (
+        build_desired_gif_metadata(metadata, image_file.name)
+        if image_file.suffix.lower() == ".gif"
+        else build_desired_metadata(metadata, image_file.name)
+    )
     changes, timezone_category = compare_metadata(image_file, desired, current or {})
     if timezone_category:
         reports[timezone_category].append(image_path)
@@ -1149,15 +1233,19 @@ def process_video(
     sidecar_override: Path | None = None,
     output_name: str | None = None,
     metadata_title_filename: str | None = None,
+    operation_folder: Path | None = None,
 ) -> tuple[bool, bool, bool, bool]:
     """Process one video; return sidecar, changed, written, and failed flags."""
     video_path = str(video_file.resolve())
     output_video = output_folder / (output_name or video_file.name)
+    renamed = output_video.name != video_file.name
     reports["all"].append(video_path)
 
     # Check recognition independently of whether a JSON sidecar exists.
     current = read_video_metadata(video_file)
     if current is None:
+        if write_mode == "prepare":
+            return False, renamed, False, True
         return process_fallback_file(
             video_file, output_folder, write_mode, reports,
             sidecar_override=sidecar_override, output_name=output_name,
@@ -1165,8 +1253,20 @@ def process_video(
 
     sidecar = sidecar_override or find_metadata_file(video_file.parent, video_file)
     if sidecar is None:
-        failed = write_mode == "image" and not copy_image(video_file, output_video)
-        return False, False, False, failed
+        if write_mode in {"image", "prepare"}:
+            copied = copy_image(video_file, output_video)
+            if copied and write_mode == "prepare":
+                copied = write_diff_report(
+                    video_file, None, operation_folder, [], output_name, output_folder
+                )
+            if copied and renamed:
+                reports["changed"].append(str(output_video.resolve()))
+            return False, renamed, False, not copied
+        if renamed and not write_diff_report(
+            video_file, None, output_folder, [], output_name
+        ):
+            return False, True, False, True
+        return False, renamed, False, False
 
     metadata = load_sidecar(sidecar)
     if metadata is None:
@@ -1178,38 +1278,41 @@ def process_video(
     desired = build_desired_video_metadata(
         metadata, metadata_title_filename or video_file.name
     )
-    if desired and current is None:
-        if write_mode == "image":
-            if not copy_image(video_file, output_video):
-                return True, False, False, True
-            has_filesystem_dates = any(
-                tag in desired for tag in ("FileModifyDate", "FileCreateDate")
-            )
-            filesystem_ok = apply_filesystem_metadata(output_video, desired)
-            wrote_filesystem_dates = filesystem_ok and has_filesystem_dates
-            if wrote_filesystem_dates:
-                reports["changed"].append(str(output_video.resolve()))
-            return True, False, wrote_filesystem_dates, not filesystem_ok
-        return True, False, False, False
-
+    if sidecar_override is not None:
+        source_date = parse_filesystem_datetime(current.get("QuickTime:CreateDate"))
+        takeout_date = parse_filesystem_datetime(desired.get("XMP:CreateDate"))
+        if source_date is not None and takeout_date is not None:
+            difference = (source_date - takeout_date).total_seconds()
+            if abs(difference) > 2:
+                log(
+                    "warning",
+                    f"Motion video date differs from its JPEG sidecar by "
+                    f"{difference / 3600:+.2f}h: {video_file.name}",
+                )
+                reports["motion_video_time_conflict"].append(video_path)
     changes = compare_video_metadata(desired, current or {})
     if changes:
         log("warning", f"Found {len(changes)} changed tag(s): {video_file.name}")
 
-    if write_mode == "image":
+    if write_mode in {"image", "prepare"}:
         if not copy_image(video_file, output_video):
-            return True, bool(changes), False, True
-        if not changes:
-            return True, False, False, False
-        if not apply_video_metadata(output_video, changes):
+            return True, bool(changes) or renamed, False, True
+        if changes and not apply_video_metadata(output_video, changes):
             return True, True, False, True
-        reports["changed"].append(str(output_video.resolve()))
+        if write_mode == "prepare" and not write_diff_report(
+            video_file, sidecar, operation_folder, changes, output_name, output_folder
+        ):
+            return True, True, False, True
+        if changes or renamed:
+            reports["changed"].append(str(output_video.resolve()))
         log("success", f"Wrote updated video: {output_video}")
-        return True, True, True, False
+        return True, bool(changes) or renamed, bool(changes), False
 
-    if changes and not write_diff_report(video_file, sidecar, output_folder, changes):
+    if (changes or renamed) and not write_diff_report(
+        video_file, sidecar, output_folder, changes, output_name
+    ):
         return True, True, False, True
-    return True, bool(changes), False, False
+    return True, bool(changes) or renamed, False, False
 
 
 def process_photo_folder(
@@ -1249,8 +1352,7 @@ def process_photo_folder(
         for media_file in media_files
     }
     output_names = Counter(
-        f"{media_file.name}.mp4" if media_file.suffix.lower() == ".mp"
-        else corrected_by_file[media_file] or media_file.name
+        corrected_by_file[media_file] or media_file.name
         for media_file in media_files
     )
     corrected_names = Counter(
@@ -1260,10 +1362,7 @@ def process_photo_folder(
         suffix = media_file.suffix.lower()
         corrected_name = corrected_by_file[media_file]
         action = action_by_file[media_file]
-        output_name = (
-            f"{media_file.name}.mp4" if suffix == ".mp"
-            else corrected_name or media_file.name
-        )
+        output_name = corrected_name or media_file.name
         if write_mode == "prepare" and action is None:
             skipped += 1
             continue
@@ -1289,16 +1388,22 @@ def process_photo_folder(
                 output_folder.mkdir(parents=True, exist_ok=True)
 
         # In image mode, an existing destination means this source file has
-        # already been copied/processed. Pixel .MP files get an .mp4 suffix.
+        # already been copied/processed.
         output_file = output_folder / output_name
         if write_mode == "image" and output_file.exists():
             skipped += 1
             log("info", f"Skipping already processed file: {output_file}")
             continue
 
-        if suffix == ".mp":
-            # Pixel Motion Photo components are trusted to be MP4 containers.
-            # Their companion JPEG owns the Takeout supplemental metadata JSON.
+        operation_folder = None
+        if write_mode == "prepare":
+            operation_folder = (
+                output_folder.parent / "operations" / "prepare" / folder.name
+            )
+            operation_folder.mkdir(parents=True, exist_ok=True)
+
+        if re.search(r"\.MP(?:~\d+)?$", media_file.name, re.IGNORECASE) and corrected_name:
+            # Pixel Motion Photo videos use the JSON attached to their JPEG pair.
             companion_jpeg = Path(f"{media_file}.jpg")
             sidecar = find_motion_photo_metadata_file(media_file)
             has_sidecar, changed, was_written, had_error = process_video(
@@ -1307,32 +1412,27 @@ def process_photo_folder(
                 write_mode,
                 reports,
                 sidecar_override=sidecar,
-                output_name=f"{media_file.name}.mp4",
+                output_name=output_name,
                 metadata_title_filename=(
                     companion_jpeg.name if companion_jpeg.is_file() else media_file.name
                 ),
+                operation_folder=operation_folder,
+            )
+        elif suffix in VIDEO_EXTENSIONS or action == "mp4_rename":
+            has_sidecar, changed, was_written, had_error = process_video(
+                media_file, output_folder, write_mode, reports,
+                output_name=output_name,
+                operation_folder=operation_folder,
             )
         else:
-            if suffix in VIDEO_EXTENSIONS:
-                processor = process_video
-            elif suffix in IMAGE_EXTENSIONS:
-                processor = process_image
-            else:
-                processor = process_fallback_file
-            if action is not None:
-                operation_folder = None
-                if write_mode == "prepare":
-                    operation_folder = (
-                        output_folder.parent / "operations" / "prepare" / folder.name
-                    )
-                    operation_folder.mkdir(parents=True, exist_ok=True)
+            if suffix in IMAGE_EXTENSIONS:
                 has_sidecar, changed, was_written, had_error = process_image(
                     media_file, output_folder, write_mode, reports,
                     output_name=output_name,
                     operation_folder=operation_folder,
                 )
             else:
-                has_sidecar, changed, was_written, had_error = processor(
+                has_sidecar, changed, was_written, had_error = process_fallback_file(
                     media_file, output_folder, write_mode, reports
                 )
         sidecars += has_sidecar
@@ -1399,6 +1499,7 @@ def write_global_reports(
         "timezone_within_12h": "timezone_differences_within_12h.txt",
         "timezone_over_12h": "timezone_differences_over_12h.txt",
         "failed_to_recognize": "failed_to_recognize.txt",
+        "motion_video_time_conflict": "motion_video_time_conflicts.txt",
     }
     for key, filename in report_files.items():
         paths = sorted(set(reports[key]), key=str.casefold)
@@ -1422,6 +1523,7 @@ def write_global_reports(
         f"Likely timezone differences within +/-12h: {len(set(reports['timezone_within_12h']))}",
         f"Date differences over +/-12h: {len(set(reports['timezone_over_12h']))}",
         f"Files ExifTool failed to recognize: {len(set(reports['failed_to_recognize']))}",
+        f"Motion videos with a different source time than their JPEG sidecar: {len(set(reports['motion_video_time_conflict']))}",
         "Unrecognized and unsupported file types are copied in image mode; only filesystem dates are applied when photoTakenTime is available.",
         "Verified Pixel .MP Motion Photo MP4 components are copied unchanged with an .mp4 extension and processed using the companion .MP.jpg supplemental JSON when available.",
     ]
@@ -1434,7 +1536,7 @@ def write_global_reports(
     elif write_mode == "prepare":
         meta_lines.extend((
             "",
-            "Only mislabeled WebP/JPEG files and edited images using a sibling sidecar were processed.",
+            "Only mislabeled media, numbered-sidecar images, GIFs needing UTC XMP, and edited images using a sibling sidecar were processed.",
             "Ready replacements are listed in manifest.jsonl; per-file operations are in <folder>/*.diff.txt.",
         ))
     (output_root / "meta.txt").write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
@@ -1457,6 +1559,7 @@ def find_and_process_photo_folders(
         "timezone_within_12h": [],
         "timezone_over_12h": [],
         "failed_to_recognize": [],
+        "motion_video_time_conflict": [],
     }
     totals = [0, 0, 0, 0, 0]
     prepare_manifest: list[dict[str, str]] = []
@@ -1521,7 +1624,7 @@ def parse_args() -> argparse.Namespace:
         "--write",
         choices=("image", "diff", "prepare"),
         default="diff",
-        help="image: process all files; diff: write reports only (default); prepare: repair mislabeled WebP/JPEG and edited images without sidecars",
+        help="image: process all files; diff: write reports only (default); prepare: repair mislabeled media, GIF dates, numbered sidecars, and edited images",
     )
     return parser.parse_args()
 
@@ -1558,7 +1661,7 @@ def main() -> int:
     if args.write == "image":
         log("info", "All source files except JSON sidecars were copied to the output directory; recognized files receive supported metadata writes, while unrecognized files receive filesystem-date writes only.")
     elif args.write == "prepare":
-        log("info", "Only mislabeled WebP/JPEG and edited images without sidecars were written. Operation reports and manifest are in operations/prepare/.")
+        log("info", "Only targeted media repairs were written. Operation reports and manifest are in operations/prepare/.")
     elif args.write == "diff":
         log("info", "Only per-media diff reports for files with metadata changes were written.")
     report_directory = output_dir / "operations" / "prepare" if args.write == "prepare" else output_dir

@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -31,6 +32,22 @@ def is_webp(path: Path) -> bool:
 def is_jpeg(path: Path) -> bool:
     with path.open("rb") as file:
         return file.read(3) == b"\xff\xd8\xff"
+
+
+def is_png(path: Path) -> bool:
+    with path.open("rb") as file:
+        return file.read(8) == b"\x89PNG\r\n\x1a\n"
+
+
+def is_gif(path: Path) -> bool:
+    with path.open("rb") as file:
+        return file.read(6) in {b"GIF87a", b"GIF89a"}
+
+
+def is_mp4(path: Path) -> bool:
+    with path.open("rb") as file:
+        header = file.read(12)
+    return header[4:8] == b"ftyp" and header[8:12] != b"qt  "
 
 
 def file_inside(root: Path, relative: str) -> Path:
@@ -60,7 +77,10 @@ def load_manifest(prepare_root: Path) -> list[dict[str, str]]:
             if entry["status"] not in {"ready", "failed"}:
                 raise ValueError(f"Invalid status on line {number}")
             action = entry.setdefault("action", "webp_rename")
-            if action not in {"webp_rename", "jpeg_rename", "edited_metadata"}:
+            if action not in {
+                "webp_rename", "jpeg_rename", "png_rename", "mp4_rename",
+                "edited_metadata", "gif_timezone", "numbered_sidecar",
+            }:
                 raise ValueError(f"Invalid action on line {number}")
             folder = entry["folder"]
             old_name = entry["old_name"]
@@ -71,9 +91,28 @@ def load_manifest(prepare_root: Path) -> list[dict[str, str]]:
                     raise ValueError(f"Expected a JPEG name on line {number}")
                 new_name = Path(old_name).stem + ".webp"
             elif action == "jpeg_rename":
-                if Path(old_name).suffix.lower() != ".png":
-                    raise ValueError(f"Expected a PNG name on line {number}")
+                if Path(old_name).suffix.lower() not in {".png", ".heic", ".heif"}:
+                    raise ValueError(f"Expected a PNG/HEIC/HEIF name on line {number}")
                 new_name = Path(old_name).stem + ".jpg"
+            elif action == "png_rename":
+                if Path(old_name).suffix.lower() not in {".jpg", ".jpeg"}:
+                    raise ValueError(f"Expected a JPEG name on line {number}")
+                new_name = Path(old_name).stem + ".png"
+            elif action == "mp4_rename":
+                if re.search(r"\.MP(?:~\d+)?$", old_name, re.IGNORECASE):
+                    new_name = old_name + ".mp4"
+                elif Path(old_name).suffix.lower() in {".mov", ".mkv"}:
+                    new_name = Path(old_name).stem + ".mp4"
+                else:
+                    raise ValueError(f"Expected a MOV/MKV/MP name on line {number}")
+            elif action == "gif_timezone":
+                if Path(old_name).suffix.lower() != ".gif":
+                    raise ValueError(f"Expected a GIF name on line {number}")
+                new_name = old_name
+            elif action == "numbered_sidecar":
+                if not re.search(r"\(\d+\)\.[^.]+$", old_name):
+                    raise ValueError(f"Expected a numbered filename on line {number}")
+                new_name = old_name
             else:
                 if not Path(old_name).stem.endswith("-edited"):
                     raise ValueError(f"Expected an edited image on line {number}")
@@ -105,6 +144,12 @@ def plan_operations(
             raise ValueError(f"Prepared file is not WebP: {prepared}")
         if entry["action"] == "jpeg_rename" and not is_jpeg(prepared):
             raise ValueError(f"Prepared file is not JPEG: {prepared}")
+        if entry["action"] == "png_rename" and not is_png(prepared):
+            raise ValueError(f"Prepared file is not PNG: {prepared}")
+        if entry["action"] == "mp4_rename" and not is_mp4(prepared):
+            raise ValueError(f"Prepared file is not MP4: {prepared}")
+        if entry["action"] == "gif_timezone" and not is_gif(prepared):
+            raise ValueError(f"Prepared file is not GIF: {prepared}")
         prepared_by_name.setdefault(entry["old_name"], []).append((entry, prepared))
 
     wanted_names = {entry["old_name"] for entry in entries}
@@ -132,6 +177,10 @@ def plan_operations(
                 if candidate[0]["action"] == "edited_metadata"
                 or (candidate[0]["action"] == "webp_rename" and is_webp(old))
                 or (candidate[0]["action"] == "jpeg_rename" and is_jpeg(old))
+                or (candidate[0]["action"] == "png_rename" and is_png(old))
+                or (candidate[0]["action"] == "mp4_rename" and is_mp4(old))
+                or (candidate[0]["action"] == "gif_timezone" and is_gif(old))
+                or (candidate[0]["action"] == "numbered_sidecar" and is_jpeg(old))
             ]
             if not compatible:
                 warnings.append({
