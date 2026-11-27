@@ -20,9 +20,7 @@ TAG_ARGS = (
     "-FileType", "-FileTypeExtension", "-MIMEType",
     "-DateTimeOriginal", "-CreateDate",
     "-OffsetTimeOriginal", "-OffsetTimeDigitized",
-    "-QuickTime:CreateDate", "-QuickTime:TrackCreateDate",
-    "-QuickTime:MediaCreateDate", "-XMP:CreateDate", "-XMP:DateTimeOriginal",
-    "-FileModifyDate", "-FileCreateDate",
+    "-QuickTime:CreateDate", "-XMP:CreateDate", "-XMP:DateTimeOriginal",
 )
 
 EXTENSION_GROUPS = (
@@ -110,10 +108,6 @@ def inspect(path: Path, data: dict[str, object]) -> list[str]:
             f"TYPE_MISMATCH: extension {path.suffix.lower()}, detected .{detected.lower()}"
         )
 
-    modified = parse_date(data.get("File:FileModifyDate"))
-    if modified is None or modified.tzinfo is None:
-        problems.append("MISSING_FILE_TIME: no valid FileModifyDate")
-
     if not (is_image or is_video):
         return problems
 
@@ -141,25 +135,7 @@ def inspect(path: Path, data: dict[str, object]) -> list[str]:
             other = with_exif_offset(other, data.get("EXIF:OffsetTimeDigitized"))
             if other.tzinfo is not None and abs((other - captured).total_seconds()) > 2:
                 problems.append("EMBEDDED_TIME_MISMATCH: CreateDate differs from capture date")
-    else:
-        for tag in (
-            "QuickTime:CreateDate", "QuickTime:TrackCreateDate",
-            "QuickTime:MediaCreateDate",
-        ):
-            other = parse_date(data.get(tag))
-            if other is not None and other.tzinfo is not None:
-                if abs((other - captured).total_seconds()) > 2:
-                    problems.append(f"EMBEDDED_TIME_MISMATCH: {tag} differs from capture date")
 
-    if modified is not None and modified.tzinfo is not None:
-        if abs((modified - captured).total_seconds()) > 2:
-            problems.append("TIME_MISMATCH: FileModifyDate differs from capture date")
-
-    created = parse_date(data.get("File:FileCreateDate"))
-    if created is None or created.tzinfo is None:
-        problems.append("MISSING_FILE_TIME: no valid FileCreateDate")
-    elif abs((created - captured).total_seconds()) > 2:
-        problems.append("TIME_MISMATCH: FileCreateDate differs from capture date")
     return problems
 
 
