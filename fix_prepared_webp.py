@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace old mislabeled JPEGs with files produced by --write prepare."""
+"""Replace media files with corrected versions produced by --write prepare."""
 
 from __future__ import annotations
 
@@ -28,6 +28,11 @@ def is_webp(path: Path) -> bool:
     return header[:4] == b"RIFF" and header[8:12] == b"WEBP"
 
 
+def is_jpeg(path: Path) -> bool:
+    with path.open("rb") as file:
+        return file.read(3) == b"\xff\xd8\xff"
+
+
 def file_inside(root: Path, relative: str) -> Path:
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts or not path.parts:
@@ -54,13 +59,26 @@ def load_manifest(prepare_root: Path) -> list[dict[str, str]]:
                 raise ValueError(f"Invalid manifest fields on line {number}")
             if entry["status"] not in {"ready", "failed"}:
                 raise ValueError(f"Invalid status on line {number}")
+            action = entry.setdefault("action", "webp_rename")
+            if action not in {"webp_rename", "jpeg_rename", "edited_metadata"}:
+                raise ValueError(f"Invalid action on line {number}")
             folder = entry["folder"]
             old_name = entry["old_name"]
             if Path(folder).name != folder or Path(old_name).name != old_name:
                 raise ValueError(f"Unsafe name on line {number}")
-            if Path(old_name).suffix.lower() not in {".jpg", ".jpeg"}:
-                raise ValueError(f"Expected a JPEG name on line {number}")
-            expected = str(Path(folder) / (Path(old_name).stem + ".webp"))
+            if action == "webp_rename":
+                if Path(old_name).suffix.lower() not in {".jpg", ".jpeg"}:
+                    raise ValueError(f"Expected a JPEG name on line {number}")
+                new_name = Path(old_name).stem + ".webp"
+            elif action == "jpeg_rename":
+                if Path(old_name).suffix.lower() != ".png":
+                    raise ValueError(f"Expected a PNG name on line {number}")
+                new_name = Path(old_name).stem + ".jpg"
+            else:
+                if not Path(old_name).stem.endswith("-edited"):
+                    raise ValueError(f"Expected an edited image on line {number}")
+                new_name = old_name
+            expected = str(Path(folder) / new_name)
             if entry["prepared"] != expected:
                 raise ValueError(f"Unexpected prepared path on line {number}")
             entries.append(entry)
@@ -83,8 +101,10 @@ def plan_operations(
         prepared = file_inside(prepare_root, entry["prepared"])
         if not prepared.is_file() or prepared.is_symlink():
             raise ValueError(f"Prepared file is missing or is a symlink: {prepared}")
-        if not is_webp(prepared):
+        if entry["action"] == "webp_rename" and not is_webp(prepared):
             raise ValueError(f"Prepared file is not WebP: {prepared}")
+        if entry["action"] == "jpeg_rename" and not is_jpeg(prepared):
+            raise ValueError(f"Prepared file is not JPEG: {prepared}")
         prepared_by_name.setdefault(entry["old_name"], []).append((entry, prepared))
 
     wanted_names = {entry["old_name"] for entry in entries}
@@ -107,18 +127,24 @@ def plan_operations(
         if not candidates:
             continue
         for old in matches:
-            if not is_webp(old):
+            compatible = [
+                candidate for candidate in candidates
+                if candidate[0]["action"] == "edited_metadata"
+                or (candidate[0]["action"] == "webp_rename" and is_webp(old))
+                or (candidate[0]["action"] == "jpeg_rename" and is_jpeg(old))
+            ]
+            if not compatible:
                 warnings.append({
                     "status": "warning", "old_name": old_name,
-                    "target": str(old), "reason": "Target is not a mislabeled WebP",
+                    "target": str(old), "reason": "Target format does not match any prepared version",
                 })
                 continue
             old_hash = digest(old)
             hash_matches = [
-                candidate for candidate in candidates
+                candidate for candidate in compatible
                 if candidate[0].get("source_sha256") == old_hash
             ]
-            choices = hash_matches or candidates
+            choices = hash_matches or compatible
             selected_entry, prepared = choices[0]
             if len(choices) > 1 and len({digest(path) for _, path in choices}) > 1:
                 warnings.append({
@@ -126,14 +152,14 @@ def plan_operations(
                     "target": str(old),
                     "reason": f"Several prepared versions match; using {selected_entry['prepared']}",
                 })
-            elif not hash_matches and len(candidates) > 1:
+            elif not hash_matches and len(compatible) > 1:
                 warnings.append({
                     "status": "warning", "old_name": old_name,
                     "target": str(old),
                     "reason": f"No source hash matched; using {selected_entry['prepared']}",
                 })
             new = old.with_name(prepared.name)
-            if new.exists() or new.is_symlink():
+            if new != old and (new.exists() or new.is_symlink()):
                 warnings.append({
                     "status": "warning", "old_name": old_name,
                     "target": str(old), "reason": f"Destination already exists: {new}",
@@ -204,10 +230,11 @@ def main() -> int:
                 shutil.copy2(prepared, temp_name)
                 if digest(temp_name) != digest(prepared):
                     raise OSError("Copied file failed checksum verification")
-                if not old.is_file() or new.exists():
+                if not old.is_file() or (new != old and new.exists()):
                     raise OSError("Target changed after plan was created")
                 os.replace(temp_name, new)
-                old.unlink()
+                if new != old:
+                    old.unlink()
                 write_record(log_file, {**operation, "status": "replaced"})
             except OSError as error:
                 errors += 1
